@@ -17,8 +17,7 @@ class TB:
         self.verbose = verbose
         self.idle = [0] * size
         self.cycle = 0  # Rising edge 0 is reset.
-        top = dut.dut if dut._name == "sa_dummy_tb" else dut
-        self.core = top.sa_core
+        self.core = getattr(dut, "dut", dut).sa_core
         self.weights = [
             [self.core.gen_col[j].gen_row[i].pe.b for j in range(size)]
             for i in range(size)

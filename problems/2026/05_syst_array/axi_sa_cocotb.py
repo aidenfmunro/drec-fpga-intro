@@ -1,61 +1,103 @@
 import random
+from itertools import repeat
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge, Timer
+from cocotb.triggers import FallingEdge, RisingEdge
 from cocotbext.axi import AxiBus, AxiRam
 
-
-def matmul(a, b):
-    return [[sum(x * y for x, y in zip(row, col)) for col in zip(*b)] for row in a]
-
+SIZE = 4
+MATRIX_BYTES = SIZE * SIZE * 2
 BASE_ADDR_A = 0x0000
 BASE_ADDR_B = 0x1000
 BASE_ADDR_C = 0x2000
 
+
+def matmul(a, b):
+    return [[sum(x * y for x, y in zip(row, col)) & 0xFFFF for col in zip(*b)]
+            for row in a]
+
+
+def pauses(seed):
+    rng = random.Random(seed)
+    while True:
+        yield from repeat(True, rng.randrange(9))
+        yield False
+
+
 class TB:
     def __init__(self, dut):
         self.dut = dut
-    
         self.axi_ram = AxiRam(
             AxiBus.from_prefix(dut, "m_axi"),
             dut.clk,
             dut.rst_n,
             reset_active_level=False,
-            size = 2 ** 14
+            size=2**14,
         )
-
-        cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+        Clock(dut.clk, 10, unit="ns").start()
 
     async def reset(self):
-        self.dut.rst_n.setimmediatevalue(0)
-        await RisingEdge(self.dut.clk)
+        self.dut.i_start_b.value = 0
+        self.dut.i_start_c.value = 0
+        self.dut.rst_n.value = 0
+        await FallingEdge(self.dut.clk)
         self.dut.rst_n.value = 1
         await RisingEdge(self.dut.clk)
 
+    def enable_stalls(self, seed):
+        rd, wr = self.axi_ram.read_if, self.axi_ram.write_if
 
-    def load_matrix(self, addr, matrix, *, by_column=False):
-        vectors = zip(*matrix) if by_column else matrix
+        channels = (rd.ar_channel, rd.r_channel, wr.aw_channel, wr.w_channel, wr.b_channel)
 
-        words = [value & 0xFFFF for vector in vectors for value in vector]
+        for i, channel in enumerate(channels, start=1):
+            channel.set_pause_generator(pauses(seed + i))
 
-        self.axi_ram.write_words(addr, words, ws=2, byteorder="little")
+    async def run_command(self, start, ready, *final_transfer):
+        dut = self.dut
+        await FallingEdge(dut.clk)
+        assert ready.value and not dut.o_busy.value
+        start.value = 1
+        await FallingEdge(dut.clk)
+        start.value = 0
+        assert dut.o_busy.value
 
-    def read_matrix(self, addr, size=4):
-        return [
-            self.axi_ram.read_words(addr + row * size * 2, size, ws=2)
-            for row in range(size)
-        ]
+        # Sample the handshake at the rising edge, then check registered o_done.
+        transferred = False
 
-    async def start_b(self):
-        self.dut.i_start_b.value = 1
-        await RisingEdge(self.dut.clk)
-        self.dut.i_start_b.value = 0
+        for _ in range(256):
+            await RisingEdge(dut.clk)
+            transferred |= all(signal.value for signal in final_transfer)
+            await FallingEdge(dut.clk)
+            if dut.o_done.value:
+                assert transferred, "o_done before the final AXI handshake"
+                return
 
-        await FallingEdge(self.dut.o_done)
+        raise AssertionError(f"{start._name}: no o_done after 256 cycles")
 
-    async def start_c(self):
-        assert 1
+    async def load_b(self, b, addr=BASE_ADDR_B):
+        dut = self.dut
+        columns = [x & 0xFFFF for col in zip(*b) for x in col]
+        self.axi_ram.write_words(addr, columns, ws=2)
+        dut.i_addr_b.value = addr
+        await self.run_command(dut.i_start_b, dut.o_ready_b,
+                                dut.m_axi_rvalid, dut.m_axi_rready, dut.m_axi_rlast)
+
+    async def matmul(self, a, addr_a=BASE_ADDR_A, addr_c=BASE_ADDR_C):
+        rows = [x & 0xFFFF for row in a for x in row]
+
+        self.axi_ram.write_words(addr_a, rows, ws=2)
+        self.axi_ram.write(addr_c, b"\xff" * MATRIX_BYTES)
+
+        self.dut.i_addr_a.value = addr_a
+        self.dut.i_addr_c.value = addr_c
+
+        await self.run_command(self.dut.i_start_c, self.dut.o_ready_c, self.dut.m_axi_bvalid, self.dut.m_axi_bready)
+
+        words = self.axi_ram.read_words(addr_c, SIZE * SIZE, ws=2)
+
+        return [words[i:i + SIZE] for i in range(0, len(words), SIZE)]
+
 
 @cocotb.test()
 async def test_matmul_identity(dut):
@@ -72,122 +114,39 @@ async def test_matmul_identity(dut):
     tb = TB(dut)
     await tb.reset()
 
-    tb.dut.i_addr_a.value = BASE_ADDR_A; 
-    tb.dut.i_addr_b.value = BASE_ADDR_B;
-    tb.dut.i_addr_c.value = BASE_ADDR_C;
-
-    tb.load_matrix(BASE_ADDR_A, a)
-    tb.load_matrix(BASE_ADDR_B, b, by_column=True)
-
-    tb.dut.i_start_b.value = 1
-    await RisingEdge(tb.dut.clk)
-    tb.dut.i_start_b.value = 0
-
-    await RisingEdge(tb.dut.clk)
-
-    assert int(tb.dut.o_busy.value) == 1
-
-    await FallingEdge(tb.dut.o_done) 
-
-    tb.dut.i_start_c.value = 1
-    await RisingEdge(tb.dut.clk)
-    tb.dut.i_start_c.value = 0
-
-    await RisingEdge(tb.dut.clk)
-
-    assert int(tb.dut.o_busy.value) == 1
-
-    await FallingEdge(tb.dut.o_done) 
-
-    tb.axi_ram.hexdump(BASE_ADDR_C, 64)
-
-    actual = tb.read_matrix(BASE_ADDR_C)
-
-    expected = matmul(a, b)
-
-    assert actual == expected, f"Expected {expected}, got {actual}"
+    await tb.load_b(b)
+    actual = await tb.matmul(a)
+    assert actual == b
 
 
 @cocotb.test()
 async def test_matmul_stress_with_axi_stalls(dut):
-    seed = 0x5A17
+    seed = 0x67
     rng = random.Random(seed)
-    size = 4
-    case_count = 64
+
     tb = TB(dut)
-    dut.i_start_b.value = 0
-    dut.i_start_c.value = 0
     await tb.reset()
+    tb.enable_stalls(seed)
 
-    def pauses(channel_seed):
-        channel_rng = random.Random(channel_seed)
-        while True:
-            for _ in range(channel_rng.randrange(9)):
-                yield True
-            yield False
+    def matrix():
+        return [[rng.randrange(512) for _ in range(SIZE)] for _ in range(SIZE)]
 
-    ram = tb.axi_ram
-    channels = (
-        ram.read_if.ar_channel,
-        ram.read_if.r_channel,
-        ram.write_if.aw_channel,
-        ram.write_if.w_channel,
-        ram.write_if.b_channel,
-    )
-    for index, channel in enumerate(channels):
-        channel.set_pause_generator(pauses(seed + index + 1))
+    def address(base):
+        return base + rng.randrange(0, 512, MATRIX_BYTES)
 
-    async def run_command(start, final_transfer, context):
-        await FallingEdge(dut.clk)
-        assert not int(dut.o_busy.value), f"{context}: DUT is still busy"
-        start.value = 1
-        await FallingEdge(dut.clk)
-        start.value = 0
-
-        transferred = False
-        for _ in range(256):
-            # Sample the handshake before the rising edge, then sample the FSM outputs.
-            transferred |= all(int(signal.value) for signal in final_transfer)
-            await RisingEdge(dut.clk)
-            await ReadOnly()
-            if int(dut.o_done.value):
-                assert transferred, f"{context}: o_done before the final AXI handshake"
-                await FallingEdge(dut.clk)
-                return
-            await FallingEdge(dut.clk)
-        raise AssertionError(f"{context}: no o_done after 256 cycles")
-
-    def random_matrix():
-        return [[rng.randrange(512) for _ in range(size)] for _ in range(size)]
-
-    read_completion = (dut.m_axi_rvalid, dut.m_axi_rready, dut.m_axi_rlast)
-    write_completion = (dut.m_axi_bvalid, dut.m_axi_bready)
-    matrix_bytes = size * size * 2
-
-    for case in range(case_count):
-        context = f"seed=0x{seed:X}, case={case}"
+    for case in range(1000):
         if case % 4 == 0:
-            b = random_matrix()
-            addr_b = BASE_ADDR_B + rng.randrange(0, 512, matrix_bytes)
-            tb.load_matrix(addr_b, b, by_column=True)
-            dut.i_addr_b.value = addr_b
-            await run_command(dut.i_start_b, read_completion, f"{context}, load B")
+            b = matrix()
+            addr_b = address(BASE_ADDR_B)
+            await tb.load_b(b, addr_b)
 
-        a = random_matrix()
-        addr_a = BASE_ADDR_A + rng.randrange(0, 512, matrix_bytes)
-        addr_c = BASE_ADDR_C + rng.randrange(0, 512, matrix_bytes)
-        tb.load_matrix(addr_a, a)
-        ram.write(addr_c, b"\xFF" * matrix_bytes)
-        dut.i_addr_a.value = addr_a
-        dut.i_addr_c.value = addr_c
-        await run_command(dut.i_start_c, write_completion, f"{context}, write C")
+        a = matrix()
+        addr_a, addr_c = address(BASE_ADDR_A), address(BASE_ADDR_C)
+        actual = await tb.matmul(a, addr_a, addr_c)
 
-        expected = [[value & 0xFFFF for value in row] for row in matmul(a, b)]
-        actual = tb.read_matrix(addr_c, size)
+        expected = matmul(a, b)
+
         assert actual == expected, (
-            f"{context}: A=0x{addr_a:X}, B=0x{addr_b:X}, C=0x{addr_c:X}; "
+            f"seed={seed:#x}, case={case}, A={addr_a:#x}, B={addr_b:#x}, C={addr_c:#x}: "
             f"expected {expected}, got {actual}"
         )
-
-    dut._log.info("Passed %d matrix products with AXI stalls (seed=0x%X)",
-                  case_count, seed)

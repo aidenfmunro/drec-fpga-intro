@@ -1,7 +1,8 @@
 module axi_sa #(
     parameter ADDR_WIDTH = 32,
     parameter DATA_WIDTH = 64,
-    parameter SIZE = 4
+    parameter SIZE = 4,
+    parameter OUTSTAND_NUM = 64
 ) (
     input logic clk,
     input logic rst_n,
@@ -13,6 +14,8 @@ module axi_sa #(
     input  logic [ADDR_WIDTH-1:0]        i_addr_b,
     input  logic [ADDR_WIDTH-1:0]        i_addr_c,
 
+    output logic                         o_ready_b,
+    output logic                         o_ready_c,
     output logic                         o_busy,
     output logic                         o_done,
 
@@ -52,6 +55,17 @@ module axi_sa #(
     output logic                         m_axi_rready
 );
 
+localparam OUT_CNT_WIDTH = $clog2(OUTSTAND_NUM + 1);
+localparam WR_CNT_WIDTH = $clog2(SIZE + 1);
+
+logic ar_fire, r_fire, aw_fire, w_fire, b_fire;
+
+assign ar_fire = m_axi_arvalid & m_axi_arready;
+assign r_fire = m_axi_rvalid & m_axi_rready;
+assign aw_fire = m_axi_awvalid & m_axi_awready;
+assign b_fire = m_axi_bvalid & m_axi_bready;
+assign w_fire = m_axi_wvalid & m_axi_wready;
+
 logic [DATA_WIDTH-1:0] sa_i_data;
 logic [DATA_WIDTH-1:0] sa_o_data;
 logic                  sa_i_vld;
@@ -59,143 +73,97 @@ logic                  sa_o_vld;
 logic                  sa_i_rdy;
 logic                  sa_o_rdy;
 
-logic [ADDR_WIDTH-1:0] rd_addr;
-logic [ADDR_WIDTH-1:0] wr_addr;
+logic [OUT_CNT_WIDTH-1:0] a_sent, a_read, c_done, b_at;
+logic [WR_CNT_WIDTH-1:0] wr_cnt;
+
+logic [ADDR_WIDTH-1:0] a_addr, c_addr;
+logic                  ar_pending, aw_pending;
+
+typedef enum logic [1:0] {
+    B_IDLE,
+    B_WAIT,
+    B_LOAD,
+    B_DONE
+} b_state_t;
+
+b_state_t b_state;
+
+logic [OUT_CNT_WIDTH-1:0] pending;
+assign pending = a_sent - c_done;
+
+assign o_busy = (pending != 0) | (b_state != B_IDLE);
+
+assign o_ready_b = !ar_pending &
+                 (b_state == B_IDLE);
+
+assign o_ready_c = !ar_pending & !aw_pending & !i_start_b 
+                    & (pending < OUT_CNT_WIDTH'(OUTSTAND_NUM));
+
+logic start_b, start_c;
+assign start_b = i_start_b & o_ready_b;
+assign start_c = i_start_c & o_ready_c;
+
+wire [ADDR_WIDTH-1:0] araddr_next;
+
+assign araddr_next = start_b ? i_addr_b : i_addr_a;
+
+// AR 
+
+assign m_axi_araddr  = ar_pending ? a_addr : araddr_next;
+assign m_axi_arvalid = ar_pending | start_b | start_c;
+
+assign m_axi_arsize  = 3'($clog2(DATA_WIDTH / 8));
+assign m_axi_arburst = 2'b01;
+assign m_axi_arlen   = 8'(SIZE - 1);
+assign m_axi_arprot  = '0;
+assign m_axi_arid    = '0;
+
+// AW 
+
+assign m_axi_awaddr  = aw_pending ? c_addr : i_addr_c;
+assign m_axi_awvalid = aw_pending | start_c;
+
+assign m_axi_awsize  = 3'($clog2(DATA_WIDTH / 8));
+assign m_axi_awburst = 2'b01;
+assign m_axi_awlen   = 8'(SIZE - 1);
+assign m_axi_awprot  = '0;
+assign m_axi_awid    = '0;
+
+always_ff @(posedge clk or negedge rst_n) begin
+      if (!rst_n) begin
+          ar_pending <= 1'b0;
+          aw_pending <= 1'b0;
+      end else begin
+          // AR buffer
+          if ((start_b || start_c) && !m_axi_arready) begin
+              a_addr <= araddr_next;
+              ar_pending  <= 1'b1;
+          end else if (ar_fire) begin
+              ar_pending <= 1'b0;
+          end
+
+          // AW buffer
+          if (start_c && !m_axi_awready) begin
+              c_addr <= i_addr_c;
+              aw_pending  <= 1'b1;
+          end else if (aw_fire) begin
+              aw_pending <= 1'b0;
+          end
+
+      end
+  end
+
+// R
+logic r_last;
+assign r_last = r_fire &
+                m_axi_rlast;
+assign sa_i_data = m_axi_rdata;
+assign sa_i_vld = m_axi_rvalid; 
+assign m_axi_rready = sa_o_rdy;
 
 logic load_b;
-logic read_b;
-
-logic aw_done, w_done;
-
-logic w_fire, aw_fire, ar_fire, r_fire, b_fire;
-assign w_fire = m_axi_wvalid & m_axi_wready;
-assign aw_fire = m_axi_awvalid & m_axi_awready;
-assign r_fire = m_axi_rvalid & m_axi_rready;
-assign ar_fire = m_axi_arvalid & m_axi_arready;
-assign b_fire = m_axi_bvalid & m_axi_bready;
-
-typedef enum logic [3:0] {
-    WR_IDLE,
-    WR,
-    WR_RESP,
-    WR_DONE
-} wr_state_t;
-
-typedef enum logic [3:0] {
-    RD_IDLE,
-    RD_ADDR,
-    RD_DATA,
-    LOAD_B,
-    RD_DONE
-} rd_state_t;
-
-rd_state_t rd_state, rd_next_state;
-wr_state_t wr_state, wr_next_state;
-
-always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n)
-        rd_state <= RD_IDLE;
-    else
-        rd_state <= rd_next_state;
-end
-
-always_comb begin
-    rd_next_state = rd_state;
-
-    case (rd_state) 
-    RD_IDLE: begin
-        if (i_start_b)
-            rd_next_state = LOAD_B;
-        else if (i_start_c)
-            rd_next_state = RD_ADDR;
-    end
-
-    LOAD_B: begin
-        rd_next_state = RD_ADDR;
-    end
-    RD_ADDR: begin 
-        if (ar_fire)
-            rd_next_state = RD_DATA;
-    end
-    RD_DATA: begin 
-        if (r_fire & m_axi_rlast) begin 
-                rd_next_state = RD_DONE;
-        end
-    end
-
-    RD_DONE: begin 
-        rd_next_state = RD_IDLE;
-    end 
-
-    default:
-        rd_next_state = RD_IDLE;
-    endcase 
-end
-
-
-always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n)
-        wr_state <= WR_IDLE;
-    else
-        wr_state <= wr_next_state;
-end
-
-always_comb begin
-    wr_next_state = wr_state;
-    case (wr_state)
-    WR_IDLE: begin 
-        if (i_start_c)
-            wr_next_state = WR;
-    end
-    WR: begin 
-        if (aw_done & w_done)
-            wr_next_state = WR_RESP;
-    end
-
-    WR_RESP: begin 
-        if (b_fire)
-            wr_next_state = WR_DONE;
-    end
-
-    WR_DONE:
-        wr_next_state = WR_IDLE;
-
-    default: 
-        wr_next_state = WR_IDLE;
-    endcase
-end
-
-// R/W addr ctrl
-
-always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        read_b  <= '0;
-        rd_addr <= '0;
-    end else begin
-        if (rd_state == RD_IDLE) begin
-            if (i_start_b) begin
-                read_b  <= 1'b1;
-                rd_addr <= i_addr_b;
-            end else if (i_start_c) begin 
-                rd_addr <= i_addr_a;
-            end
-        end else if (rd_state == RD_DONE) begin
-            read_b <= 1'b0;
-        end
-    end
-end
-
-always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        wr_addr <= '0;
-    end else begin
-        if (wr_state == WR_IDLE) begin
-            if (i_start_c) begin 
-                wr_addr <= i_addr_c;
-            end
-        end
-    end
-end
+assign load_b = (b_state == B_WAIT) &
+                (a_read == b_at);
 sa_top #(
     .SIZE(SIZE),
     .WIDTH(DATA_WIDTH) 
@@ -211,72 +179,88 @@ sa_top #(
     .i_rdy (sa_i_rdy)
 );
 
-// AW
-
-always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        aw_done <= '0;
-    end else if (wr_state == WR_IDLE) begin
-        aw_done <= '0;
-    end else begin
-        if (aw_fire)
-            aw_done <= 1'b1;
-    end
-end
-
-assign m_axi_awsize  = $clog2(DATA_WIDTH / 8);
-assign m_axi_awburst = 2'b01; // INCR
-assign m_axi_awlen   = SIZE - 1; // 4 beats
-assign m_axi_awprot  = '0;
-assign m_axi_awaddr  = wr_addr;
-assign m_axi_awid    = '0;
-assign m_axi_awvalid = (wr_state == WR) & !aw_done;
-
 // W
 
-localparam COUNT_WIDTH = $clog2(SIZE + 1);
-logic [COUNT_WIDTH-1:0] wr_cnt;
+assign m_axi_wdata  = sa_o_data;
+assign m_axi_wvalid = sa_o_vld;
+assign sa_i_rdy     = m_axi_wready;
+
+assign m_axi_wlast = (wr_cnt == WR_CNT_WIDTH'(SIZE - 1));
 
 always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
+    if (!rst_n) 
         wr_cnt <= '0;
-    end else if (wr_state == WR_IDLE) begin
-        wr_cnt <= '0;
-    end else begin
-        if (w_fire)
-            wr_cnt <= wr_cnt + 1;
-    end
+    else if (w_fire) 
+        wr_cnt <= m_axi_wlast ? '0 : wr_cnt + 1'b1;
 end
-
-assign w_done = (wr_cnt == SIZE);
-
-assign m_axi_wdata = sa_o_data;
-assign m_axi_wlast = (wr_cnt == SIZE - 1);
-assign m_axi_wvalid = sa_o_vld & (wr_state == WR) & !w_done;
-assign sa_i_rdy = m_axi_wready & (wr_state == WR);
-
-// AR
-
-assign m_axi_arsize  = $clog2(DATA_WIDTH / 8);
-assign m_axi_arburst = 2'b01; // INCR
-assign m_axi_arlen   = SIZE - 1; // 4 beats
-assign m_axi_arprot  = '0;
-assign m_axi_araddr  = rd_addr;
-assign m_axi_arid    = '0;
-assign m_axi_arvalid = (rd_state == RD_ADDR);
-
-// R 
-
-assign sa_i_data = m_axi_rdata;
-assign sa_i_vld = (rd_state == RD_DATA) & m_axi_rvalid;
-assign m_axi_rready = (rd_state == RD_DATA) & sa_o_rdy; 
 
 // B
 
-assign m_axi_bready = (wr_state == WR_RESP); 
+logic b_turn, done_b;
+assign b_turn = (b_state != B_IDLE) &
+                (c_done == b_at);
 
-assign o_busy = (rd_state != RD_IDLE) || (wr_state != WR_IDLE);
-assign o_done = (read_b & rd_state == RD_DONE) || (wr_state == WR_DONE);
-assign load_b = (rd_state == LOAD_B);
+assign done_b = b_turn &
+                (b_state == B_DONE);
+
+assign m_axi_bready = rst_n & !b_turn;
+
+// Outstanding ctrl
+
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        a_sent  <= '0;
+        a_read  <= '0;
+        c_done  <= '0;
+        o_done  <= 1'b0;
+    end else begin
+        if (start_c)
+            a_sent <= a_sent + 1'b1;
+
+        if (r_last && b_state != B_LOAD)
+            a_read <= a_read + 1'b1;
+
+        if (b_fire)
+            c_done <= c_done + 1'b1;
+
+        o_done <= b_fire || done_b;
+
+    end
+end
+
+// B matrix FSM
+
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        b_at    <= '0;
+        b_state <= B_IDLE;
+    end else begin
+        case (b_state)
+        B_IDLE: begin
+            if (start_b) begin
+                b_at    <= a_sent;
+                b_state <= B_WAIT;
+            end
+        end
+
+        B_WAIT: begin
+            if (load_b)
+                b_state <= B_LOAD;
+        end
+
+        B_LOAD: begin
+            if (r_last)
+                b_state <= B_DONE;
+        end
+
+        B_DONE: begin
+            if (done_b)
+                b_state <= B_IDLE;
+        end
+        default:
+            b_state <= B_IDLE;
+        endcase
+    end
+end
 
 endmodule

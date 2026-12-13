@@ -13,6 +13,8 @@ module axi_sa_stub #(
     input  logic [ADDR_WIDTH-1:0]        i_addr_b,
     input  logic [ADDR_WIDTH-1:0]        i_addr_c,
 
+    output logic                         o_ready_b,
+    output logic                         o_ready_c,
     output logic                         o_busy,
     output logic                         o_done,
 

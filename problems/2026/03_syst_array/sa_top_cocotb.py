@@ -152,7 +152,7 @@ async def test_rnd_matmul_1000(dut):
 @cocotb.test()
 async def test_credit_fifo_backpressure(dut):
     size = 4
-    fifo_depth = 8  
+    fifo_depth = 9
     identity = [[int(row == column) for column in range(size)] for row in range(size)]
     rows = [[index + 1] * size for index in range(fifo_depth)]
 

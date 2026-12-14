@@ -1,0 +1,12 @@
+../02_syst_array/src/sr.sv
+../02_syst_array/src/delay_line.sv
+../02_syst_array/src/pe.sv
+../02_syst_array/src/sa_core.sv
+../03_syst_array/src/sa_top.sv
+../../2025/02_fifo/src/sync_fifo.v
+../05_syst_array/src/axi_sa.sv
+src/axil2reg_rd.sv
+src/axil2reg_wr.sv
+src/axil2reg.sv
+src/sa_regs.sv
+src/sa_accel.sv

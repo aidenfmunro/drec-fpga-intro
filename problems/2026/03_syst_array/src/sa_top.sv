@@ -34,7 +34,7 @@ logic [SIZE-1:0] a_vld_in;
 logic            we_data_in  [SIZE-1:0];
 logic            we_data_out [SIZE-1:0];
 
-localparam FIFO_DEPTH = 2 * SIZE;
+localparam FIFO_DEPTH = 2 * SIZE + 1;
 localparam CREDIT_WIDTH = $clog2(FIFO_DEPTH + 1);
 logic [CREDIT_WIDTH-1:0] credits;
 logic accept_a, consume_c;

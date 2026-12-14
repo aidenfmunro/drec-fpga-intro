@@ -1,0 +1,179 @@
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 5fa045c..94c15c3 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -171,6 +171,7 @@ static const MemMapEntry base_memmap[] = {
+     /* This redistributor space allows up to 2*64kB*123 CPUs */
+     [VIRT_GIC_REDIST] =         { 0x080A0000, 0x00F60000 },
+     [VIRT_UART0] =              { 0x09000000, 0x00001000 },
++    [VIRT_MUL_DEV] =            { 0x09008000, 0x00001000 },
+     [VIRT_RTC] =                { 0x09010000, 0x00001000 },
+     [VIRT_FW_CFG] =             { 0x09020000, 0x00000018 },
+     [VIRT_GPIO] =               { 0x09030000, 0x00001000 },
+@@ -975,6 +976,13 @@ static void create_uart(const VirtMachineState *vms, int uart,
+     g_free(nodename);
+ }
+ 
++static void create_mul_dev(VirtMachineState *vms)
++{
++    hwaddr base = vms->memmap[VIRT_MUL_DEV].base;
++
++    sysbus_create_simple("mul-dev", base, NULL);
++}
++
+ static void create_rtc(const VirtMachineState *vms)
+ {
+     char *nodename;
+@@ -2401,6 +2409,8 @@ static void machvirt_init(MachineState *machine)
+ 
+     create_rtc(vms);
+ 
++    create_mul_dev(vms);
++
+     create_pcie(vms);
+ 
+     if (has_ged && aarch64 && firmware_loaded && virt_is_acpi_enabled(vms)) {
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 1f1baa5..e432906 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -1,3 +1,7 @@
++config MUL_DEVICE
++    bool
++    default y
++    
+ config APPLESMC
+     bool
+     depends on ISA_BUS
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index d02d96e..ce42d54 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -1,3 +1,4 @@
++system_ss.add(when: 'CONFIG_MUL_DEVICE', if_true: files('mul-dev.c'))
+ system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
+ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+diff --git a/hw/misc/mul-dev.c b/hw/misc/mul-dev.c
+new file mode 100644
+index 0000000..c438be6
+--- /dev/null
++++ b/hw/misc/mul-dev.c
+@@ -0,0 +1,77 @@
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/misc/mul-dev.h"
++
++static void mul_dev_write(void *opaque, hwaddr addr, uint64_t val, unsigned len)
++{
++    MulDev *dev = opaque;
++
++    switch (addr) {
++        case 0x00:
++            dev->a = val;
++            break;
++        case 0x04:
++            dev->b = val;
++            break;
++    }
++}
++
++static uint64_t mul_dev_read(void *opaque, hwaddr addr, unsigned len)
++{
++    MulDev *dev = opaque;
++
++    switch (addr) {
++        case 0x00:
++            return dev->a;
++        case 0x04:
++            return dev->b;
++        case 0x08:
++            return (uint32_t)(dev->a * dev->b);
++        default:
++            return 0;
++    }
++}
++
++static const MemoryRegionOps mul_dev_ops = {
++    .read  = mul_dev_read,
++    .write = mul_dev_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void mul_dev_init(Object *obj)
++{
++    MulDev *s = MUL_DEV(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    qemu_log("%s: enter\n", __func__);
++
++    s->a = 0;
++    s->b = 0;
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &mul_dev_ops, s,
++                          TYPE_MUL_DEV, MUL_DEV_SIZE);
++
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static void mul_dev_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->desc = TYPE_MUL_DEV;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo mul_dev_info = {
++    .name           = TYPE_MUL_DEV,
++    .parent         = TYPE_SYS_BUS_DEVICE,
++    .instance_size  = sizeof(MulDev),
++    .instance_init  = mul_dev_init,
++    .class_init     = mul_dev_class_init,
++};
++
++static void mul_dev_register_types(void)
++{
++    type_register_static(&mul_dev_info);
++}
++
++type_init(mul_dev_register_types)
+\ No newline at end of file
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index aca4f80..51031bc 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -63,6 +63,7 @@ enum {
+     VIRT_GIC_REDIST,
+     VIRT_SMMU,
+     VIRT_UART0,
++    VIRT_MUL_DEV,
+     VIRT_MMIO,
+     VIRT_RTC,
+     VIRT_FW_CFG,
+diff --git a/include/hw/misc/mul-dev.h b/include/hw/misc/mul-dev.h
+new file mode 100644
+index 0000000..801acb5
+--- /dev/null
++++ b/include/hw/misc/mul-dev.h
+@@ -0,0 +1,20 @@
++#ifndef HW_MISC_MUL_DEV_H
++#define HW_MISC_MUL_DEV_H
++
++#include "hw/sysbus.h"
++#include "exec/memory.h"
++#include "qom/object.h"
++
++#define MUL_DEV_SIZE 0x1000
++#define TYPE_MUL_DEV "mul-dev"
++
++struct MulDev {
++    SysBusDevice parent;
++    MemoryRegion iomem;
++    uint32_t a;
++    uint32_t b;
++};
++
++OBJECT_DECLARE_SIMPLE_TYPE(MulDev, MUL_DEV)
++
++#endif
+\ No newline at end of file
